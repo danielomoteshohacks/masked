@@ -14,3 +14,7 @@ CLAUDE.md
 CLAUDE.local.md
 .claude/
 .mcp.json
+
+# Playwright output
+test-results/
+playwright-report/
