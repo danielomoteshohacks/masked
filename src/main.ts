@@ -821,6 +821,18 @@ passageLengthValue.textContent = `${REGION_SECONDS} s`;
 setHomeBusy(false);
 homeNote.textContent = 'Uses a short built-in song. Headphones needed.';
 show('home');
+// Start the engine as soon as the page is idle, so its script is fetched
+// while the connection that loaded the page is still up: on a flaky mobile
+// network the test then still works if the signal drops a minute later.
+const warmUpEngine = (): void => {
+  try {
+    ensureEngine();
+  } catch {
+    // Reported when a song is loaded, where the user can act on it.
+  }
+};
+if ('requestIdleCallback' in window) requestIdleCallback(warmUpEngine, { timeout: 2000 });
+else setTimeout(warmUpEngine, 500);
 if (!hasWebAudio(window as MaybeAudioGlobals)) {
   startMain.disabled = true;
   homeError.hidden = false;
