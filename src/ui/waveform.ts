@@ -9,7 +9,9 @@ const KEY_STEP_SECONDS = 0.5;
  * Pointer events cover mouse, touch and pen with one code path.
  */
 export class WaveformView {
-  private mono: Float32Array | null = null;
+  /** The song's own channel data (views into its AudioBuffer, not copies:
+   *  a mono mix of a 10-minute song would cost another 100 MB). */
+  private channels: readonly Float32Array[] | null = null;
   private duration = 0;
   private regionLength = 0;
   private start = 0;
@@ -40,9 +42,9 @@ export class WaveformView {
     return this.regionLength;
   }
 
-  setAudio(mono: Float32Array, sampleRate: number): void {
-    this.mono = mono;
-    this.duration = mono.length / sampleRate;
+  setAudio(channels: readonly Float32Array[], sampleRate: number): void {
+    this.channels = channels.length > 0 ? channels : null;
+    this.duration = (channels[0]?.length ?? 0) / sampleRate;
     // A song shorter than 10 s is used whole.
     this.regionLength = Math.min(REGION_SECONDS, this.duration);
     this.start = 0;
@@ -81,16 +83,21 @@ export class WaveformView {
     const columns = this.canvas.width;
     this.peakMin = new Float32Array(columns);
     this.peakMax = new Float32Array(columns);
-    const mono = this.mono;
-    if (!mono || mono.length === 0) return;
-    const perColumn = mono.length / columns;
+    const channels = this.channels;
+    const length = channels?.[0]?.length ?? 0;
+    if (!channels || length === 0) return;
+    const scale = 1 / channels.length;
+    const perColumn = length / columns;
     for (let x = 0; x < columns; x++) {
       const from = Math.floor(x * perColumn);
       const to = Math.max(from + 1, Math.floor((x + 1) * perColumn));
       let lo = 0;
       let hi = 0;
-      for (let i = from; i < to && i < mono.length; i++) {
-        const v = mono[i];
+      for (let i = from; i < to && i < length; i++) {
+        // The mono mix, one sample at a time.
+        let v = 0;
+        for (const channel of channels) v += channel[i];
+        v *= scale;
         if (v < lo) lo = v;
         if (v > hi) hi = v;
       }
@@ -107,7 +114,7 @@ export class WaveformView {
     const color = (name: string, fallback: string) => styles.getPropertyValue(name).trim() || fallback;
 
     ctx.clearRect(0, 0, width, height);
-    if (!this.mono || this.duration === 0) return;
+    if (!this.channels || this.duration === 0) return;
 
     const toX = (seconds: number) => (seconds / this.duration) * width;
     const regionX0 = toX(this.start);
@@ -155,7 +162,7 @@ export class WaveformView {
   }
 
   private handlePointerDown(e: PointerEvent): void {
-    if (!this.mono) return;
+    if (!this.channels) return;
     const t = this.timeAt(e.clientX);
     if (t < this.start || t > this.start + this.regionLength) {
       // Tapping outside the region jumps it there, centred on the tap, which

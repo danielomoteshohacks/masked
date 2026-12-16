@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { FFT } from './fft';
 import { absoluteThresholdSpl, hzToBark, powerToSpl, schroederSpreadingDb, splToPower } from './masking';
-import { mixToMono } from './mono';
 import { sqrtHannWindow } from './stft';
 
 describe('FFT', () => {
@@ -58,12 +57,5 @@ describe('psychoacoustic formulas', () => {
   it('maps a full-scale sine power (0.5) to 96 dB SPL and back', () => {
     expect(powerToSpl(0.5)).toBeCloseTo(96, 9);
     expect(splToPower(powerToSpl(0.123))).toBeCloseTo(0.123, 12);
-  });
-});
-
-describe('mixToMono', () => {
-  it('averages channels', () => {
-    const mono = mixToMono([new Float32Array([1, 0.5]), new Float32Array([0, -0.5])]);
-    expect(Array.from(mono)).toEqual([0.5, 0]);
   });
 });

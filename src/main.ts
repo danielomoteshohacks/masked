@@ -13,7 +13,6 @@ import { DEMO_TRACK, demoTrackUrl } from './demo';
 import { DEMO_SONG_TITLE, renderDemoSong } from './audio/demo-song';
 import { CancelledError, EngineClient, type AnalysisJob } from './engine/client';
 import { PEAK_CEILING, samplePeak } from './engine/loudness';
-import { mixToMono } from './engine/mono';
 import type { AnalyzeResponse } from './engine/protocol';
 import { earScore } from './quiz/ear-score';
 import { interpretThreshold } from './quiz/scoring';
@@ -42,9 +41,12 @@ function $<T extends HTMLElement>(selector: string): T {
 
 /** "+20 dB" boost for the removed-only version, in Studio mode only. */
 const REMOVED_BOOST = 10;
-/** Whole-song analysis keeps the original and the processed song in memory.
- *  Past about 15 minutes that is more than many phones allow a single tab. */
-const MAX_SONG_SECONDS = 15 * 60;
+/** Whole-song analysis keeps the original and the processed song in memory,
+ *  and briefly a copy of each on its way to and from the engine. Measured in
+ *  Chromium, a 10-minute stereo song peaks at about 1 GB above the page's own
+ *  use, which is close to what phones allow a single tab; 15 minutes would
+ *  crash many of them. Almost every song is well under 10 minutes. */
+const MAX_SONG_SECONDS = 10 * 60;
 
 type Screen = 'home' | GameScreen | 'studio';
 const screens: Record<Screen, HTMLElement> = {
@@ -325,7 +327,7 @@ async function loadSong(
     const buffer = data instanceof ArrayBuffer ? await decodeAudio(context, data) : data;
     if (token !== loadToken) return;
     if (buffer.duration > MAX_SONG_SECONDS) {
-      throw new Error(`That song is ${formatTime(buffer.duration)} long. Pick one under 15 minutes.`);
+      throw new Error(`That song is ${formatTime(buffer.duration)} long. Pick one under 10 minutes.`);
     }
     if (buffer.duration < 3) throw new Error('That clip is too short. Pick a whole song.');
     const channels = Array.from({ length: buffer.numberOfChannels }, (_, c) => buffer.getChannelData(c));
@@ -351,7 +353,7 @@ async function loadSong(
     song = { name, buffer, headroom: Math.min(1, PEAK_CEILING / peak) };
     setHomeBusy(false);
     // The waveform (for choosing a passage in Studio mode) is drawn from a mono mix.
-    waveform.setAudio(mixToMono(channels), buffer.sampleRate);
+    waveform.setAudio(channels, buffer.sampleRate);
     waveform.setRegion(0, Number(passageLength.value));
     renderStudioSong();
     reloadStudioPlayer();
