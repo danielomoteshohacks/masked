@@ -10,6 +10,7 @@ import {
 } from './audio/load';
 import { SyncedPlayer, type Mix } from './audio/synced-player';
 import { DEMO_TRACK, demoTrackUrl } from './demo';
+import { DEMO_SONG_TITLE, renderDemoSong } from './audio/demo-song';
 import { CancelledError, EngineClient, type AnalysisJob } from './engine/client';
 import { PEAK_CEILING, samplePeak } from './engine/loudness';
 import { mixToMono } from './engine/mono';
@@ -231,7 +232,7 @@ function ensureGame(): Game {
 
 function setHomeBusy(busy: boolean): void {
   startMain.disabled = busy;
-  startMain.textContent = busy ? 'Loading your song...' : DEMO_TRACK ? 'Take the 5-minute test' : 'Pick a song you love';
+  startMain.textContent = busy ? 'Loading the song...' : 'Take the 5-minute test';
 }
 
 /** Opens the file picker. Must run inside a click, or browsers block it. */
@@ -247,31 +248,50 @@ function pickFile(destination: Destination): void {
   fileInput.click();
 }
 
+let demoBuffer: AudioBuffer | null = null;
+
 function loadDemo(destination: Destination): void {
-  const demo = DEMO_TRACK;
-  if (!demo) return;
+  let context: AudioContext;
   try {
-    ensureAudio();
+    context = ensureAudio();
   } catch (error) {
     showToast((error as Error).message, 'error');
     return;
   }
-  void loadSong(
-    demo.title,
-    async () => {
-      const response = await fetch(demoTrackUrl(demo.file));
-      if (!response.ok) throw new Error("The demo song didn't load. Try your own song instead.");
-      return response.arrayBuffer();
-    },
-    destination,
-  );
+  const demo = DEMO_TRACK;
+  if (demo) {
+    void loadSong(
+      demo.title,
+      async () => {
+        const response = await fetch(demoTrackUrl(demo.file));
+        if (!response.ok) throw new Error("The demo song didn't load. Try your own song instead.");
+        return response.arrayBuffer();
+      },
+      destination,
+    );
+  } else {
+    // Rendered at the playback rate, so it needs no decoding or resampling.
+    void loadSong(
+      DEMO_SONG_TITLE,
+      async () => {
+        if (demoBuffer) return demoBuffer;
+        // Rendering blocks the page for a moment, so let the "Loading" label paint first.
+        await new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0)));
+        const channels = renderDemoSong(context.sampleRate);
+        const buffer = context.createBuffer(channels.length, channels[0].length, context.sampleRate);
+        channels.forEach((data, c) => buffer.copyToChannel(data, c));
+        // Kept for the session: the song never changes, so a replay starts at once.
+        demoBuffer = buffer;
+        return buffer;
+      },
+      destination,
+    );
+  }
 }
 
 startMain.addEventListener('click', () => {
   homeError.hidden = true;
-  // Until the built-in demo song is added, the main button asks for a song.
-  if (DEMO_TRACK) loadDemo('game');
-  else pickFile('game');
+  loadDemo('game');
 });
 ownSong.addEventListener('click', () => {
   homeError.hidden = true;
@@ -284,7 +304,11 @@ for (const link of document.querySelectorAll<HTMLButtonElement>('[data-go-studio
 
 // ---- Loading a song ---------------------------------------------------------------
 
-async function loadSong(name: string, readData: () => Promise<ArrayBuffer>, destination: Destination): Promise<void> {
+async function loadSong(
+  name: string,
+  readData: () => Promise<ArrayBuffer | AudioBuffer>,
+  destination: Destination,
+): Promise<void> {
   // If a second file is chosen while the first is still decoding, only the
   // newest one may take over.
   const token = ++loadToken;
@@ -310,7 +334,9 @@ async function loadSong(name: string, readData: () => Promise<ArrayBuffer>, dest
   }
 
   try {
-    const buffer = await decodeAudio(context, await readData());
+    // A file arrives as bytes to decode; the synthesised demo is already audio.
+    const data = await readData();
+    const buffer = data instanceof ArrayBuffer ? await decodeAudio(context, data) : data;
     if (token !== loadToken) return;
     if (buffer.duration > MAX_SONG_SECONDS) {
       throw new Error(`That song is ${formatTime(buffer.duration)} long. Pick one under 15 minutes.`);
@@ -495,7 +521,6 @@ function openStudio(scrollToResults: boolean): void {
 function renderStudioSong(): void {
   studioEmpty.hidden = song !== null;
   studioContent.hidden = song === null;
-  $('#studio-demo').hidden = DEMO_TRACK === null;
   if (!song) {
     studioTitle.textContent = 'Load a song';
     studioMeta.textContent = '';
@@ -785,12 +810,7 @@ new LiveWave($<HTMLCanvasElement>('#studio-wave'), { bars: 56, idle: 0.06 });
 passageLength.value = String(REGION_SECONDS);
 passageLengthValue.textContent = `${REGION_SECONDS} s`;
 setHomeBusy(false);
-if (DEMO_TRACK) {
-  homeNote.textContent = 'Uses a short built-in song. Headphones needed.';
-} else {
-  ownSong.hidden = true;
-  homeNote.textContent = 'Any song file from your phone or computer works. It stays on your device. Headphones needed.';
-}
+homeNote.textContent = 'Uses a short built-in song. Headphones needed.';
 show('home');
 if (!hasWebAudio(window as MaybeAudioGlobals)) {
   startMain.disabled = true;
