@@ -313,25 +313,11 @@ async function loadSong(
   // newest one may take over.
   const token = ++loadToken;
   const context = ensureAudio();
-  job?.cancel();
-  job = null;
-  studioPlayer?.stop();
-  autoRegion.reject(new Error('A different song was chosen.'));
-  autoRegion = deferred();
-  song = null;
-  analysis = null;
-  baseline = null;
-  analysisProgress = 0;
-  pausedAt = 0;
-  selected = 'original';
-  map.clear();
-  momentsEl.replaceChildren();
   setHomeBusy(true);
-  if (destination === 'studio') {
-    studioTitle.textContent = name;
-    studioMeta.textContent = 'Opening...';
-    setAnalysisState('running');
-  }
+  // The current song stays loaded (and playable) until the new one has
+  // decoded and passed its checks, so a bad file never costs the user the
+  // song they already had open.
+  if (destination === 'studio') studioMeta.textContent = `Opening ${name}...`;
 
   try {
     // A file arrives as bytes to decode; the synthesised demo is already audio.
@@ -343,7 +329,26 @@ async function loadSong(
     }
     if (buffer.duration < 3) throw new Error('That clip is too short. Pick a whole song.');
     const channels = Array.from({ length: buffer.numberOfChannels }, (_, c) => buffer.getChannelData(c));
-    song = { name, buffer, headroom: Math.min(1, PEAK_CEILING / Math.max(samplePeak(channels), 1e-9)) };
+    const peak = samplePeak(channels);
+    // Below −80 dBFS there is nothing to hear, so every version of the test
+    // would sound the same and the staircase could never converge.
+    if (peak < 1e-4) throw new Error('That file is silent. Pick a song with some music in it.');
+
+    // The new song is good: retire everything that belonged to the old one.
+    job?.cancel();
+    job = null;
+    studioPlayer?.stop();
+    autoRegion.reject(new Error('A different song was chosen.'));
+    autoRegion = deferred();
+    analysis = null;
+    baseline = null;
+    analysisProgress = 0;
+    pausedAt = 0;
+    selected = 'original';
+    map.clear();
+    momentsEl.replaceChildren();
+    if (destination === 'studio') setAnalysisState('running');
+    song = { name, buffer, headroom: Math.min(1, PEAK_CEILING / peak) };
     setHomeBusy(false);
     // The waveform (for choosing a passage in Studio mode) is drawn from a mono mix.
     waveform.setAudio(mixToMono(channels), buffer.sampleRate);
@@ -376,7 +381,9 @@ async function loadSong(
       homeError.hidden = false;
       homeError.textContent = message;
     } else {
-      setAnalysisState('error', message);
+      // Put the Studio header back to the song that is still loaded (or to
+      // "Load a song" if there is none); the toast says what went wrong.
+      renderStudioSong();
       showToast(message, 'error');
     }
   }
