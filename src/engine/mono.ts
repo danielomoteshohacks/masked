@@ -1,7 +1,7 @@
 /**
- * Average all channels into one. The masking decision is made once on this
- * mono mix and then applied to every channel, so left and right keep exactly
- * the same bins and the stereo image does not wobble between frames.
+ * Average all channels into one, for drawing the waveform. (The masking
+ * decision does not use this: it is made per channel, because a mono mix
+ * cancels anything that is out of phase between left and right.)
  * Averaging (rather than summing) keeps the level comparable to one channel.
  */
 export function mixToMono(channels: readonly Float32Array[]): Float32Array {
