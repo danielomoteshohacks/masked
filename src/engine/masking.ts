@@ -79,21 +79,38 @@ const ENERGY_FLOOR = 1e-30;
 const LOG_FLOOR = 1e-30;
 
 // The spreading function is evaluated tens of millions of times per song, so it
-// is tabulated once at 0.01 Bark resolution (far finer than the model's accuracy).
+// is tabulated once at 0.005 Bark resolution. The bin and the masker positions
+// are each rounded to a table step, so a lookup can be off by up to one step:
+// at the steepest part of the curve (about 25 dB per Bark) that is 0.125 dB,
+// far finer than the model's own accuracy.
 const SPREAD_RANGE_BARK = 25;
-const SPREAD_STEP_BARK = 0.01;
+const SPREAD_STEP_BARK = 0.005;
+/** Table index of dz = 0. */
+const SPREAD_CENTER = Math.round(SPREAD_RANGE_BARK / SPREAD_STEP_BARK);
 const SPREAD_TABLE = (() => {
-  const count = Math.round((2 * SPREAD_RANGE_BARK) / SPREAD_STEP_BARK) + 1;
+  const count = 2 * SPREAD_CENTER + 1;
   const table = new Float64Array(count);
   for (let i = 0; i < count; i++) {
-    const dz = -SPREAD_RANGE_BARK + i * SPREAD_STEP_BARK;
+    const dz = (i - SPREAD_CENTER) * SPREAD_STEP_BARK;
     table[i] = Math.pow(10, schroederSpreadingDb(dz) / 10);
   }
   return table;
 })();
 
-function spreadLinear(dz: number): number {
-  const i = Math.round((dz + SPREAD_RANGE_BARK) / SPREAD_STEP_BARK);
+/**
+ * How far the spreading is followed on each side of a masker. Past these
+ * distances the Schroeder curve is more than 110 dB down (it falls about
+ * 25 dB per Bark below the masker and 10 dB per Bark above it), so even a
+ * full-scale masker contributes less than the threshold of hearing there.
+ * Skipping those bins changes no decision and makes the spreading step
+ * several times faster.
+ */
+export const SPREAD_REACH_BELOW_BARK = 5.5;
+export const SPREAD_REACH_ABOVE_BARK = 12.5;
+
+/** Spreading function in linear power, by table lookup (0.005 Bark steps). */
+export function spreadLinear(dz: number): number {
+  const i = Math.round(dz / SPREAD_STEP_BARK) + SPREAD_CENTER;
   return i < 0 || i >= SPREAD_TABLE.length ? 0 : SPREAD_TABLE[i];
 }
 
@@ -116,6 +133,13 @@ export class MaskingModel {
   readonly athPower: Float64Array;
   private readonly maskerPower: Float64Array;
   private readonly maskerBark: Float64Array;
+  /** Each bin's Bark position in spreading-table steps, so the inner loop
+   *  looks the spread up with one integer subtraction instead of float maths. */
+  private readonly binSpreadIndex: Int32Array;
+  /** First bin at or above each table step: turns a Bark range into a bin range. */
+  private readonly firstBinAtStep: Int32Array;
+  /** Spread masking per bin, summed over maskers (scratch). */
+  private readonly spreadSum: Float64Array;
 
   constructor(sampleRate: number, frameSize: number) {
     const binCount = frameSize / 2 + 1;
@@ -146,6 +170,23 @@ export class MaskingModel {
     }
     this.maskerPower = new Float64Array(this.bandCount);
     this.maskerBark = new Float64Array(this.bandCount);
+
+    this.binSpreadIndex = new Int32Array(binCount);
+    for (let k = 0; k < binCount; k++) this.binSpreadIndex[k] = Math.round(this.binBark[k] / SPREAD_STEP_BARK);
+    const steps = this.binSpreadIndex[binCount - 1] + 2;
+    this.firstBinAtStep = new Int32Array(steps + 1);
+    for (let i = 0, k = 0; i <= steps; i++) {
+      while (k < binCount && this.binSpreadIndex[k] < i) k++;
+      this.firstBinAtStep[i] = k;
+    }
+    this.spreadSum = new Float64Array(binCount);
+  }
+
+  /** First bin whose Bark position is at least `step` table steps. */
+  private binAtStep(step: number): number {
+    if (step <= 0) return 0;
+    const table = this.firstBinAtStep;
+    return step >= table.length ? this.binCount : table[step];
   }
 
   /**
@@ -193,14 +234,28 @@ export class MaskingModel {
 
     // 4. Spread every masker across the Bark scale and add the contributions
     //    (power addition), evaluated at each bin's own Bark position so the
-    //    threshold is smooth instead of a staircase at band edges.
-    for (let k = 0; k < binCount; k++) {
-      const z = binBark[k];
-      let sum = 0;
-      for (let b = 0; b < bandCount; b++) {
-        const mp = maskerPower[b];
-        if (mp > 0) sum += mp * spreadLinear(z - maskerBark[b]);
+    //    threshold is smooth instead of a staircase at band edges. Masker by
+    //    masker, over only the bins its spreading reaches.
+    const sums = this.spreadSum;
+    sums.fill(0);
+    const binIndex = this.binSpreadIndex;
+    const reachBelow = Math.round(SPREAD_REACH_BELOW_BARK / SPREAD_STEP_BARK);
+    const reachAbove = Math.round(SPREAD_REACH_ABOVE_BARK / SPREAD_STEP_BARK);
+    for (let b = 0; b < bandCount; b++) {
+      const mp = maskerPower[b];
+      if (mp <= 0) continue;
+      const maskerStep = Math.round(maskerBark[b] / SPREAD_STEP_BARK);
+      // Table index for bin k is binIndex[k] - maskerStep + SPREAD_CENTER.
+      // Within the reach that stays inside the table, so no bounds check.
+      const base = SPREAD_CENTER - maskerStep;
+      const kEnd = this.binAtStep(maskerStep + reachAbove + 1);
+      for (let k = this.binAtStep(maskerStep - reachBelow); k < kEnd; k++) {
+        sums[k] += mp * SPREAD_TABLE[base + binIndex[k]];
       }
+    }
+
+    for (let k = 0; k < binCount; k++) {
+      const sum = sums[k];
       // 5. The spread value is a threshold for a whole critical band's worth of
       //    energy. Dividing by how many bins fit in a critical band gives the
       //    threshold for a single bin (Johnston's normalisation).

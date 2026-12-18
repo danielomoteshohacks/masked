@@ -10,9 +10,9 @@ import {
 } from './audio/load';
 import { SyncedPlayer, type Mix } from './audio/synced-player';
 import { DEMO_TRACK, demoTrackUrl } from './demo';
+import { DEMO_SONG_TITLE, renderDemoSong } from './audio/demo-song';
 import { CancelledError, EngineClient, type AnalysisJob } from './engine/client';
 import { PEAK_CEILING, samplePeak } from './engine/loudness';
-import { mixToMono } from './engine/mono';
 import type { AnalyzeResponse } from './engine/protocol';
 import { earScore } from './quiz/ear-score';
 import { interpretThreshold } from './quiz/scoring';
@@ -41,9 +41,12 @@ function $<T extends HTMLElement>(selector: string): T {
 
 /** "+20 dB" boost for the removed-only version, in Studio mode only. */
 const REMOVED_BOOST = 10;
-/** Whole-song analysis keeps the original and the processed song in memory.
- *  Past about 15 minutes that is more than many phones allow a single tab. */
-const MAX_SONG_SECONDS = 15 * 60;
+/** Whole-song analysis keeps the original and the processed song in memory,
+ *  and briefly a copy of each on its way to and from the engine. Measured in
+ *  Chromium, a 10-minute stereo song peaks at about 1 GB above the page's own
+ *  use, which is close to what phones allow a single tab; 15 minutes would
+ *  crash many of them. Almost every song is well under 10 minutes. */
+const MAX_SONG_SECONDS = 10 * 60;
 
 type Screen = 'home' | GameScreen | 'studio';
 const screens: Record<Screen, HTMLElement> = {
@@ -231,7 +234,7 @@ function ensureGame(): Game {
 
 function setHomeBusy(busy: boolean): void {
   startMain.disabled = busy;
-  startMain.textContent = busy ? 'Loading your song...' : DEMO_TRACK ? 'Take the 5-minute test' : 'Pick a song you love';
+  startMain.textContent = busy ? 'Loading the song...' : 'Take the 5-minute test';
 }
 
 /** Opens the file picker. Must run inside a click, or browsers block it. */
@@ -247,31 +250,50 @@ function pickFile(destination: Destination): void {
   fileInput.click();
 }
 
+let demoBuffer: AudioBuffer | null = null;
+
 function loadDemo(destination: Destination): void {
-  const demo = DEMO_TRACK;
-  if (!demo) return;
+  let context: AudioContext;
   try {
-    ensureAudio();
+    context = ensureAudio();
   } catch (error) {
     showToast((error as Error).message, 'error');
     return;
   }
-  void loadSong(
-    demo.title,
-    async () => {
-      const response = await fetch(demoTrackUrl(demo.file));
-      if (!response.ok) throw new Error("The demo song didn't load. Try your own song instead.");
-      return response.arrayBuffer();
-    },
-    destination,
-  );
+  const demo = DEMO_TRACK;
+  if (demo) {
+    void loadSong(
+      demo.title,
+      async () => {
+        const response = await fetch(demoTrackUrl(demo.file));
+        if (!response.ok) throw new Error("The demo song didn't load. Try your own song instead.");
+        return response.arrayBuffer();
+      },
+      destination,
+    );
+  } else {
+    // Rendered at the playback rate, so it needs no decoding or resampling.
+    void loadSong(
+      DEMO_SONG_TITLE,
+      async () => {
+        if (demoBuffer) return demoBuffer;
+        // Rendering blocks the page for a moment, so let the "Loading" label paint first.
+        await new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0)));
+        const channels = renderDemoSong(context.sampleRate);
+        const buffer = context.createBuffer(channels.length, channels[0].length, context.sampleRate);
+        channels.forEach((data, c) => buffer.copyToChannel(data, c));
+        // Kept for the session: the song never changes, so a replay starts at once.
+        demoBuffer = buffer;
+        return buffer;
+      },
+      destination,
+    );
+  }
 }
 
 startMain.addEventListener('click', () => {
   homeError.hidden = true;
-  // Until the built-in demo song is added, the main button asks for a song.
-  if (DEMO_TRACK) loadDemo('game');
-  else pickFile('game');
+  loadDemo('game');
 });
 ownSong.addEventListener('click', () => {
   homeError.hidden = true;
@@ -284,43 +306,54 @@ for (const link of document.querySelectorAll<HTMLButtonElement>('[data-go-studio
 
 // ---- Loading a song ---------------------------------------------------------------
 
-async function loadSong(name: string, readData: () => Promise<ArrayBuffer>, destination: Destination): Promise<void> {
+async function loadSong(
+  name: string,
+  readData: () => Promise<ArrayBuffer | AudioBuffer>,
+  destination: Destination,
+): Promise<void> {
   // If a second file is chosen while the first is still decoding, only the
   // newest one may take over.
   const token = ++loadToken;
   const context = ensureAudio();
-  job?.cancel();
-  job = null;
-  studioPlayer?.stop();
-  autoRegion.reject(new Error('A different song was chosen.'));
-  autoRegion = deferred();
-  song = null;
-  analysis = null;
-  baseline = null;
-  analysisProgress = 0;
-  pausedAt = 0;
-  selected = 'original';
-  map.clear();
-  momentsEl.replaceChildren();
   setHomeBusy(true);
-  if (destination === 'studio') {
-    studioTitle.textContent = name;
-    studioMeta.textContent = 'Opening...';
-    setAnalysisState('running');
-  }
+  // The current song stays loaded (and playable) until the new one has
+  // decoded and passed its checks, so a bad file never costs the user the
+  // song they already had open.
+  if (destination === 'studio') studioMeta.textContent = `Opening ${name}...`;
 
   try {
-    const buffer = await decodeAudio(context, await readData());
+    // A file arrives as bytes to decode; the synthesised demo is already audio.
+    const data = await readData();
+    const buffer = data instanceof ArrayBuffer ? await decodeAudio(context, data) : data;
     if (token !== loadToken) return;
     if (buffer.duration > MAX_SONG_SECONDS) {
-      throw new Error(`That song is ${formatTime(buffer.duration)} long. Pick one under 15 minutes.`);
+      throw new Error(`That song is ${formatTime(buffer.duration)} long. Pick one under 10 minutes.`);
     }
     if (buffer.duration < 3) throw new Error('That clip is too short. Pick a whole song.');
     const channels = Array.from({ length: buffer.numberOfChannels }, (_, c) => buffer.getChannelData(c));
-    song = { name, buffer, headroom: Math.min(1, PEAK_CEILING / Math.max(samplePeak(channels), 1e-9)) };
+    const peak = samplePeak(channels);
+    // Below −80 dBFS there is nothing to hear, so every version of the test
+    // would sound the same and the staircase could never converge.
+    if (peak < 1e-4) throw new Error('That file is silent. Pick a song with some music in it.');
+
+    // The new song is good: retire everything that belonged to the old one.
+    job?.cancel();
+    job = null;
+    studioPlayer?.stop();
+    autoRegion.reject(new Error('A different song was chosen.'));
+    autoRegion = deferred();
+    analysis = null;
+    baseline = null;
+    analysisProgress = 0;
+    pausedAt = 0;
+    selected = 'original';
+    map.clear();
+    momentsEl.replaceChildren();
+    if (destination === 'studio') setAnalysisState('running');
+    song = { name, buffer, headroom: Math.min(1, PEAK_CEILING / peak) };
     setHomeBusy(false);
     // The waveform (for choosing a passage in Studio mode) is drawn from a mono mix.
-    waveform.setAudio(mixToMono(channels), buffer.sampleRate);
+    waveform.setAudio(channels, buffer.sampleRate);
     waveform.setRegion(0, Number(passageLength.value));
     renderStudioSong();
     reloadStudioPlayer();
@@ -350,7 +383,9 @@ async function loadSong(name: string, readData: () => Promise<ArrayBuffer>, dest
       homeError.hidden = false;
       homeError.textContent = message;
     } else {
-      setAnalysisState('error', message);
+      // Put the Studio header back to the song that is still loaded (or to
+      // "Load a song" if there is none); the toast says what went wrong.
+      renderStudioSong();
       showToast(message, 'error');
     }
   }
@@ -495,7 +530,6 @@ function openStudio(scrollToResults: boolean): void {
 function renderStudioSong(): void {
   studioEmpty.hidden = song !== null;
   studioContent.hidden = song === null;
-  $('#studio-demo').hidden = DEMO_TRACK === null;
   if (!song) {
     studioTitle.textContent = 'Load a song';
     studioMeta.textContent = '';
@@ -785,13 +819,20 @@ new LiveWave($<HTMLCanvasElement>('#studio-wave'), { bars: 56, idle: 0.06 });
 passageLength.value = String(REGION_SECONDS);
 passageLengthValue.textContent = `${REGION_SECONDS} s`;
 setHomeBusy(false);
-if (DEMO_TRACK) {
-  homeNote.textContent = 'Uses a short built-in song. Headphones needed.';
-} else {
-  ownSong.hidden = true;
-  homeNote.textContent = 'Any song file from your phone or computer works. It stays on your device. Headphones needed.';
-}
+homeNote.textContent = 'Uses a short built-in song. Headphones needed.';
 show('home');
+// Start the engine as soon as the page is idle, so its script is fetched
+// while the connection that loaded the page is still up: on a flaky mobile
+// network the test then still works if the signal drops a minute later.
+const warmUpEngine = (): void => {
+  try {
+    ensureEngine();
+  } catch {
+    // Reported when a song is loaded, where the user can act on it.
+  }
+};
+if ('requestIdleCallback' in window) requestIdleCallback(warmUpEngine, { timeout: 2000 });
+else setTimeout(warmUpEngine, 500);
 if (!hasWebAudio(window as MaybeAudioGlobals)) {
   startMain.disabled = true;
   homeError.hidden = false;

@@ -72,7 +72,7 @@ describe('processChannels', () => {
     expect(standard).toBeLessThan(aggressive);
   });
 
-  it('applies the same mono-derived mask to every channel', () => {
+  it('applies one shared mask to every channel', () => {
     // Identical channels must stay identical, and processed + removed must
     // add back up to the original on each channel.
     const left = add(sine(1000, -10, SR, 1), sine(1100, -50, SR, 1));

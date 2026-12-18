@@ -371,8 +371,13 @@ export class Game {
       }, 150);
       try {
         await song.region;
-      } catch {
-        this.waitText.textContent = "Sorry, that song didn't work. Try a different one.";
+      } catch (error) {
+        // A connection problem is worth naming: the song itself is fine and
+        // reloading the page fixes it. Anything else is put down to the file.
+        const offline = (error as Error).message.includes('Check your connection');
+        this.waitText.textContent = offline
+          ? "The audio engine didn't load. Check your connection, then reload the page."
+          : "Sorry, that song didn't work. Try a different one.";
         window.clearInterval(timer);
         return;
       }

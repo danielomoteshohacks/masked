@@ -25,18 +25,33 @@ export interface AnalysisJob {
   cancel(): void;
 }
 
-/** Promise-based wrapper around the engine worker. */
+/**
+ * Promise-based wrapper around the engine worker.
+ *
+ * The worker script is a separate file, so it can fail to load (a dropped
+ * connection, a flaky mobile network) even though the page itself loaded.
+ * A worker that failed to load silently drops every message sent to it, so
+ * after an error the client starts a fresh worker on the next request
+ * instead of leaving "Try again" waiting forever.
+ */
 export class EngineClient {
-  private readonly worker: Worker;
+  private worker!: Worker;
+  private broken = false;
   private nextId = 1;
   private readonly pending = new Map<number, Pending>();
 
   constructor() {
+    this.start();
+  }
+
+  private start(): void {
     // This exact `new URL(..., import.meta.url)` form is what Vite recognises
     // to bundle the worker as its own file, in dev and in the production build.
-    this.worker = new Worker(new URL('./worker.ts', import.meta.url), { type: 'module' });
+    const worker = new Worker(new URL('./worker.ts', import.meta.url), { type: 'module' });
+    this.worker = worker;
+    this.broken = false;
 
-    this.worker.addEventListener('message', (event: MessageEvent<EngineResponse>) => {
+    worker.addEventListener('message', (event: MessageEvent<EngineResponse>) => {
       const response = event.data;
       const waiter = this.pending.get(response.id);
       if (!waiter) return;
@@ -52,14 +67,20 @@ export class EngineClient {
 
     // A load or uncaught error leaves no id to match, so fail everything
     // in flight rather than leaving promises hanging forever.
-    this.worker.addEventListener('error', (event) => {
-      const error = new Error(event.message || 'The audio engine failed to start.');
+    worker.addEventListener('error', (event) => {
+      if (worker !== this.worker) return;
+      this.broken = true;
+      worker.terminate();
+      const error = new Error(
+        event.message || "The audio engine didn't load. Check your connection, then try again.",
+      );
       for (const waiter of this.pending.values()) waiter.reject(error);
       this.pending.clear();
     });
   }
 
   private send(request: EngineRequest, waiter: Pending, transfer: Transferable[]): void {
+    if (this.broken) this.start();
     this.pending.set(request.id, waiter);
     this.worker.postMessage(request, transfer);
   }

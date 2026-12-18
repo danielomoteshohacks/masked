@@ -1,5 +1,5 @@
 import { MaskingModel, splToPower } from './masking';
-import { Stft } from './stft';
+import { pairPowers, Stft } from './stft';
 
 export interface ProcessOptions {
   /**
@@ -34,7 +34,7 @@ export interface MaskingMapData {
 export interface FrameStats {
   /** Time between frame centres, in seconds (one hop). */
   frameSeconds: number;
-  /** Energy taken out of each frame (mono analysis, power units). */
+  /** Energy taken out of each frame (mean over channels, power units). */
   removedEnergy: Float32Array;
   /** Number of non-silent bins in each frame that the model removed. */
   maskedBins: Float32Array;
@@ -69,9 +69,10 @@ const MAP_TARGET_COLUMNS = 1600;
  * The masking engine, run in chunks of frames so a whole song can be processed
  * with progress updates (and cancelled between chunks).
  *
- * For each frame: measure the mono power spectrum, compute the masking
- * threshold, mark each bin keep (1) or remove (0), soften that mask with its
- * neighbours in frequency and time, and apply it to every channel.
+ * For each frame: measure each channel's power spectrum, compute each
+ * channel's masking threshold, mark each bin keep (1) if it is audible in
+ * either channel or remove (0) if it is masked in all of them, soften that
+ * mask with its neighbours in frequency and time, and apply it to every channel.
  */
 export class ChunkedProcessor {
   readonly frameCount: number;
@@ -87,6 +88,17 @@ export class ChunkedProcessor {
   // Mask rows for three consecutive frames (f-1, f, f+1), the minimum the
   // time smoothing needs. Indexed by frame % 3.
   private readonly ringPower: Float64Array[];
+  // Spectra for the same three frames, kept from the decision step so the
+  // output step does not transform the frame again. Channels are packed two
+  // to a complex FFT (left real, right imaginary), so stereo costs one
+  // forward and one inverse transform per frame. Indexed [frame % 3][pair].
+  private readonly ringRe: Float64Array[][];
+  private readonly ringIm: Float64Array[][];
+  /** Channel pairs: [first, second or -1 when the channel count is odd]. */
+  private readonly pairs: [number, number][];
+  /** Power spectra of the two channels of a pair, scratch for the per-ear decision. */
+  private readonly powerA: Float64Array;
+  private readonly powerB: Float64Array;
   private readonly ringRaw: Float32Array[];
   private readonly ringFreq: Float32Array[];
   private decidedUpTo = -1;
@@ -131,6 +143,12 @@ export class ChunkedProcessor {
     this.offsetGain = Math.pow(10, options.offsetDb / 10);
 
     this.ringPower = [0, 1, 2].map(() => new Float64Array(binCount));
+    this.pairs = [];
+    for (let c = 0; c < channels.length; c += 2) this.pairs.push([c, c + 1 < channels.length ? c + 1 : -1]);
+    this.ringRe = [0, 1, 2].map(() => this.pairs.map(() => new Float64Array(frameSize)));
+    this.ringIm = [0, 1, 2].map(() => this.pairs.map(() => new Float64Array(frameSize)));
+    this.powerA = new Float64Array(binCount);
+    this.powerB = new Float64Array(binCount);
     this.ringRaw = [0, 1, 2].map(() => new Float32Array(binCount));
     this.ringFreq = [0, 1, 2].map(() => new Float32Array(binCount));
     this.threshold = new Float64Array(binCount);
@@ -185,26 +203,51 @@ export class ChunkedProcessor {
     this.nextFrame = end;
   }
 
-  /** Mono power, keep/remove decision and frequency-smoothed mask for one frame. */
+  /**
+   * Keep/remove decision and frequency-smoothed mask for one frame.
+   *
+   * The decision is made per ear: each channel gets its own masking threshold,
+   * and a bin is kept if it is audible in either channel. On headphones each
+   * ear hears its own channel, and a loud sound in one ear does not mask a
+   * quiet one in the other (crossing between ears costs roughly 40-60 dB), so
+   * deciding on a mono mix is wrong in two ways: content that is out of phase
+   * between the channels (wide reverbs, stereo synths) cancels in the mix and
+   * was deleted outright, and a quiet sound panned to one side was "masked"
+   * by a loud sound panned to the other.
+   *
+   * The resulting mask is still shared by all channels, so left and right
+   * keep exactly the same bins and the stereo image does not wobble.
+   */
   private decide(frame: number): void {
     const slot = frame % 3;
     const power = this.ringPower[slot];
     const raw = this.ringRaw[slot];
     const freq = this.ringFreq[slot];
     const { binCount } = this.stft;
-    const { re, im } = this;
+    const channelCount = this.channels.length;
 
-    // One mask for all channels, decided on the mono mix, so left and right
-    // keep exactly the same bins and the stereo image does not wobble.
-    this.stft.forward(this.channels, frame, re, im);
-    for (let k = 0; k < binCount; k++) power[k] = (re[k] * re[k] + im[k] * im[k]) * this.powerScale;
+    power.fill(0);
+    if (this.options.removal) raw.fill(0);
+    else raw.fill(1);
 
-    if (this.options.removal) {
-      this.model.computeThreshold(power, this.threshold);
-      for (let k = 0; k < binCount; k++) raw[k] = power[k] >= this.threshold[k] * this.offsetGain ? 1 : 0;
-    } else {
-      raw.fill(1);
-    }
+    this.pairs.forEach(([a, b], p) => {
+      const re = this.ringRe[slot][p];
+      const im = this.ringIm[slot][p];
+      this.stft.forwardPair(this.channels[a], b >= 0 ? this.channels[b] : null, frame, re, im);
+      pairPowers(re, im, this.powerScale, this.powerA, b >= 0 ? this.powerB : null);
+      for (const channelPower of b >= 0 ? [this.powerA, this.powerB] : [this.powerA]) {
+        // The statistics and the Masking Map use the mean power over the
+        // channels: for identical channels it equals the old mono figure, and
+        // unlike a mono mix it never cancels.
+        for (let k = 0; k < binCount; k++) power[k] += channelPower[k] / channelCount;
+        if (this.options.removal) {
+          this.model.computeThreshold(channelPower, this.threshold);
+          for (let k = 0; k < binCount; k++) {
+            if (channelPower[k] >= this.threshold[k] * this.offsetGain) raw[k] = 1;
+          }
+        }
+      }
+    });
 
     // [1, 2, 1] / 4 across neighbouring bins. At the edges the missing
     // neighbour is replaced by the bin itself, so an all-kept row stays 1.
@@ -241,11 +284,15 @@ export class ChunkedProcessor {
     this.collectStats(f, power, raw, gains);
 
     const { re, im } = this;
-    for (let c = 0; c < this.channels.length; c++) {
-      this.stft.forward([this.channels[c]], f, re, im);
+    this.pairs.forEach(([a, b], p) => {
+      // Reuse the packed spectrum computed in decide(); copied because the
+      // inverse transform works in place.
+      re.set(this.ringRe[cur][p]);
+      im.set(this.ringIm[cur][p]);
       // A real gain scales magnitude but keeps phase, so what stays is unchanged
-      // in timing. Applying it to bin k and its mirror N-k keeps the spectrum
-      // symmetric, so the inverse comes out real.
+      // in timing. Applying it to bin k and its mirror N-k keeps each channel's
+      // spectrum symmetric, so both come back out as real signals (and still
+      // separate cleanly into the real and imaginary parts of the inverse).
       re[0] *= gains[0];
       im[0] *= gains[0];
       for (let k = 1; k < binCount; k++) {
@@ -257,8 +304,8 @@ export class ChunkedProcessor {
           im[frameSize - k] *= g;
         }
       }
-      this.stft.inverseAdd(re, im, f, this.processed[c]);
-    }
+      this.stft.inverseAddPair(re, im, f, this.processed[a], b >= 0 ? this.processed[b] : null);
+    });
 
     // The first half of this frame now has both of its contributions (from
     // the previous frame and this one), so those samples are final.

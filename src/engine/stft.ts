@@ -74,42 +74,69 @@ export class Stft {
   }
 
   /**
-   * Windowed FFT of one frame of the average of `channels` (pass a single
-   * channel to transform just that one). re and im must have frameSize
-   * entries and receive the full, mirror-symmetric spectrum.
+   * Two real channels in one complex FFT: `a` goes in the real part and `b`
+   * in the imaginary part. Every real signal has a mirror-symmetric spectrum,
+   * so the two can be pulled apart again afterwards (see pairPowers), which
+   * halves the number of transforms for stereo. Pass null for b to transform
+   * a single channel.
    */
-  forward(channels: readonly ArrayLike<number>[], frame: number, re: Float64Array, im: Float64Array): void {
+  forwardPair(a: ArrayLike<number>, b: ArrayLike<number> | null, frame: number, re: Float64Array, im: Float64Array): void {
     const { frameSize, window } = this;
     const start = this.frameStart(frame);
-    const length = channels[0]?.length ?? 0;
-    const scale = 1 / Math.max(1, channels.length);
+    const length = a.length;
     for (let n = 0; n < frameSize; n++) {
       const i = start + n;
-      let v = 0;
-      // Outside the signal we read zeros: this is the padding described above.
-      if (i >= 0 && i < length) {
-        for (const channel of channels) v += channel[i];
-        v *= scale;
-      }
-      re[n] = v * window[n];
-      im[n] = 0;
+      const inside = i >= 0 && i < length;
+      re[n] = inside ? a[i] * window[n] : 0;
+      im[n] = inside && b ? b[i] * window[n] : 0;
     }
     this.fft.transform(re, im);
   }
 
   /**
-   * Inverse FFT of a full spectrum (destroying re/im), then overlap-add of the
-   * result into `out` at the frame's position.
+   * Inverse of forwardPair, after both channels' spectra were scaled by the
+   * same real, mirror-symmetric gains (which keeps them separable): the real
+   * part of the result is channel a, the imaginary part channel b.
    */
-  inverseAdd(re: Float64Array, im: Float64Array, frame: number, out: Float32Array): void {
+  inverseAddPair(re: Float64Array, im: Float64Array, frame: number, outA: Float32Array, outB: Float32Array | null): void {
     this.fft.transform(re, im, true);
     const start = this.frameStart(frame);
-    const length = out.length;
+    const length = outA.length;
     for (let n = 0; n < this.frameSize; n++) {
       const i = start + n;
-      // The imaginary part is rounding noise (the spectrum is symmetric), so
-      // only the real part is kept.
-      if (i >= 0 && i < length) out[i] += re[n] * this.synthesisWindow[n];
+      if (i < 0 || i >= length) continue;
+      const w = this.synthesisWindow[n];
+      outA[i] += re[n] * w;
+      if (outB) outB[i] += im[n] * w;
+    }
+  }
+}
+
+/**
+ * Separates the power spectra of the two channels packed by forwardPair.
+ * With Z = FFT(a + i*b), each channel's spectrum is
+ *   A[k] = (Z[k] + conj(Z[N-k])) / 2,   B[k] = (Z[k] - conj(Z[N-k])) / (2i),
+ * so only bin k and its mirror are needed. Results are |A|^2 and |B|^2 times
+ * `scale`, for bins 0 to N/2.
+ */
+export function pairPowers(
+  re: Float64Array,
+  im: Float64Array,
+  scale: number,
+  powerA: Float64Array,
+  powerB: Float64Array | null,
+): void {
+  const n = re.length;
+  const bins = n / 2 + 1;
+  for (let k = 0; k < bins; k++) {
+    const m = k === 0 ? 0 : n - k;
+    const sr = re[k] + re[m];
+    const di = im[k] - im[m];
+    powerA[k] = ((sr * sr + di * di) / 4) * scale;
+    if (powerB) {
+      const dr = re[k] - re[m];
+      const si = im[k] + im[m];
+      powerB[k] = ((si * si + dr * dr) / 4) * scale;
     }
   }
 }

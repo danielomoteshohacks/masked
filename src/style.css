@@ -14,7 +14,7 @@
   --border: rgba(255, 255, 255, 0.12);
   --fg: #f7f4ff;
   --muted: #bcb4e3;
-  --faint: #7d74ad;
+  --faint: #8e86be; /* 5.1:1 on the cards, above the WCAG AA 4.5:1 for small text */
   --violet: #8b5cf6;
   --pink: #e05ccf;
   --coral: #ff7a6b;
