@@ -101,8 +101,6 @@ A simplified Johnston (1988) / MPEG-1 psychoacoustic model 1, computed per frame
 
 #### The formulas
 
-<br>
-
 Critical-band rate in Bark, with $f$ in Hz:
 
 ```math
@@ -132,7 +130,6 @@ A bin $k$ is removed when, in every channel $c$, its power is under the threshol
 ```math
 P_c[k] < T_c[k] \cdot 10^{\Delta / 10}
 ```
-
 
 <details>
 <summary><b>Why the decision is made per ear, not on a mono mix</b></summary>
