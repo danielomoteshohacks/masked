@@ -99,42 +99,40 @@ A simplified Johnston (1988) / MPEG-1 psychoacoustic model 1, computed per frame
 | **Decision** | A bin is removed when it is under the threshold in **every** ear. |
 | **Smoothing** | The keep/remove mask is blurred with $[1,2,1]$ in frequency and time to avoid flickering "musical noise". |
 
-<details>
-<summary><b>The formulas</b></summary>
+#### The formulas
 
 <br>
 
 Critical-band rate in Bark, with $f$ in Hz:
 
-$$
+```math
 z(f) = 13\arctan(0.00076\,f) + 3.5\arctan\!\left[\left(\frac{f}{7500}\right)^{2}\right]
-$$
+```
 
 Spreading, in dB, at a distance $\Delta z$ Bark from the masker:
 
-$$
+```math
 S(\Delta z) = 15.81 + 7.5\,(\Delta z + 0.474) - 17.5\sqrt{1 + (\Delta z + 0.474)^{2}}
-$$
+```
 
 Threshold in quiet, in dB SPL, with $f$ in kHz:
 
-$$
+```math
 T_q(f) = 3.64\,f^{-0.8} - 6.5\,e^{-0.6\,(f - 3.3)^{2}} + 10^{-3}\,f^{4}
-$$
+```
 
 Masker offset, in dB, for tonality $\alpha \in [0, 1]$ at band $z$:
 
-$$
+```math
 O(\alpha, z) = \alpha\,(14.5 + z) + (1 - \alpha)\,5.5
-$$
+```
 
 A bin $k$ is removed when, in every channel $c$, its power is under the threshold moved by the test's offset $\Delta$ in dB:
 
-$$
-P_c[k] \lt T_c[k] \cdot 10^{\Delta / 10}
-$$
+```math
+P_c[k] < T_c[k] \cdot 10^{\Delta / 10}
+```
 
-</details>
 
 <details>
 <summary><b>Why the decision is made per ear, not on a mono mix</b></summary>
