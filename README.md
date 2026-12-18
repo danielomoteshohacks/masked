@@ -215,7 +215,7 @@ CI runs both on every push and pull request. The site is published from `main` o
 
 ### Measured
 
-| | |
+| Measure | Result |
 |:--|:--|
 | **Engine speed** | 3-minute stereo song in 2.4 s in Node, down from 5.0 s before the spreading and FFT optimisations |
 | **Long songs** | A 10-minute song analysed in 28 s in the browser |
